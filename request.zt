@@ -1,0 +1,60 @@
+module request
+
+import std.fs (FsError, lstat, open, read_at, close, write_file, symlink, remove_file, make_dir)
+import plan (Wanted, Hold, LONGEST_REQUEST, request_kind, parse_request)
+
+pub fn read_request(path: Str) -> Result[Wanted, Str] uses fs {
+    let info = match lstat(path) {
+        Ok(info) => info,
+        Err(NotFound(_)) => return Err("there is no request file ${path}"),
+        Err(error) => return Err("${path}: ${error}"),
+    }
+    request_kind(info)?
+    let file = match open(path) {
+        Ok(file) => file,
+        Err(error) => return Err("${path}: ${error}"),
+    }
+    let data = read_at(file, 0, LONGEST_REQUEST + 1)
+    let _ = close(file)
+    match data {
+        Ok(data) => parse_request(data),
+        Err(error) => Err("${path}: ${error}"),
+    }
+}
+
+const SCRATCH: Str = "zattery-request-test"
+
+fn scratch(name: Str) -> Str uses fs {
+    let _ = make_dir(SCRATCH)
+    let path = "${SCRATCH}/${name}"
+    let _ = remove_file(path)
+    path
+}
+
+test "a request file of one line is read" uses fs {
+    let path = scratch("line")
+    assert write_file(path, "hold 70 80\n").is_ok()
+    assert read_request(path) == Ok(HoldAt(Hold { lower: 70, upper: 80 }))
+    assert write_file(path, "off\n").is_ok()
+    assert read_request(path) == Ok(Off)
+}
+
+test "a missing, empty or long request file is refused" uses fs {
+    let path = scratch("bad")
+    assert read_request(path) == Err("there is no request file ${path}")
+    assert write_file(path, "").is_ok()
+    assert read_request(path) == Err("the request file is empty: nothing asked yet")
+    assert write_file(path, "hold 70 80\n".pad_right(65, " ")).is_ok()
+    assert read_request(path) == Err("the request file is longer than 64 bytes")
+    assert write_file(path, "hold 70 80\n".pad_right(100_000, " ")).is_ok()
+    assert read_request(path) == Err("the request file is longer than 64 bytes")
+}
+
+test "a link to a good request is refused, and so is a directory" uses fs {
+    let target = scratch("target")
+    assert write_file(target, "hold 70 80\n").is_ok()
+    let link = scratch("link")
+    assert symlink("target", link).is_ok()
+    assert read_request(link) == Err("the request file is a link")
+    assert read_request(SCRATCH) == Err("the request file is not a regular file")
+}

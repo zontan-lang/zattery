@@ -1,0 +1,123 @@
+module helper
+
+import std.fs (lstat, write_file, set_modified)
+import std.time (now_nanos, monotonic_nanos, sleep_millis)
+import plan (Wanted, Firmware, REQUEST_FILE, APPLIED_FILE, STOPPED_NOTE, FOREIGN_ONCE_NOTE, request_line, next_pass, stopped, target_of, mismatches, describe, helper_line)
+import request (read_request)
+import keys (read_firmware, write_all)
+
+const PERIOD_MILLIS: Int = 5_000
+const FULL_PASS_NANOS: Int = 60_000_000_000
+const NOT_UNDER_LAUNCHD: Str = "zattery-helper cannot write its answers: it runs as root under launchd, started by sudo zattery-setup install"
+
+struct Outcome {
+    note: Str,
+    foreign_seen: Int,
+    not_kept: Option[Firmware],
+    decided: Bool,
+}
+
+fn request_modified() -> Int uses fs {
+    match lstat(REQUEST_FILE) {
+        Ok(info) => info.modified_nanos,
+        Err(_) => -1,
+    }
+}
+
+fn with_firmware(outcome: Str) -> Str uses smc {
+    match read_firmware() {
+        Ok(now) => "${outcome}; firmware: ${describe(now)}",
+        Err(problem) => "${outcome}; firmware not read: ${problem}",
+    }
+}
+
+fn foreign_note(foreign_seen: Int) -> Str {
+    if stopped(foreign_seen) {
+        return "; ${STOPPED_NOTE}"
+    }
+    if foreign_seen > 0 {
+        return "; ${FOREIGN_ONCE_NOTE}"
+    }
+    ""
+}
+
+fn undecided(note: Str, foreign_seen: Int, not_kept: Option[Firmware]) -> Outcome {
+    Outcome { note: note, foreign_seen: foreign_seen, not_kept: not_kept, decided: false }
+}
+
+fn apply_request(request_changed: Bool, foreign_seen: Int, not_kept: Option[Firmware]) -> Outcome uses smc, fs {
+    let wanted = match read_request(REQUEST_FILE) {
+        Ok(wanted) => wanted,
+        Err(problem) => return undecided(with_firmware("nothing changed: ${problem}"), foreign_seen, not_kept),
+    }
+    let asked = request_line(wanted).trim()
+    let before = match read_firmware() {
+        Ok(now) => now,
+        Err(problem) => return undecided("asked: ${asked}; firmware not read: ${problem}", foreign_seen, not_kept),
+    }
+    let pass = next_pass(wanted, before, request_changed, foreign_seen, not_kept)
+    let asked = "${asked}${foreign_note(pass.foreign_seen)}"
+    let target = target_of(wanted)
+    let outcome = fn(note: Str, not_kept: Option[Firmware]) { Outcome { note: note, foreign_seen: pass.foreign_seen, not_kept: not_kept, decided: true } }
+    if pass.writes.len() == 0 {
+        let wrong = mismatches(target, before)
+        if !request_changed && not_kept == Some(before) && wrong.len() > 0 {
+            return outcome("asked: ${asked}; the firmware did not keep it: ${wrong.join(", ")}", not_kept)
+        }
+        return outcome("asked: ${asked}; firmware: ${describe(before)}", if request_changed { None } else { not_kept })
+    }
+    match write_all(pass.writes) {
+        Ok(_) => {},
+        Err(problem) => return outcome(with_firmware("asked: ${asked}; write failed: ${problem}"), None),
+    }
+    match read_firmware() {
+        Ok(after) => {
+            let wrong = mismatches(target, after)
+            if wrong.len() > 0 {
+                return outcome("asked: ${asked}; the firmware did not keep it: ${wrong.join(", ")}", Some(after))
+            }
+            outcome("asked: ${asked}; firmware: ${describe(after)}", None)
+        },
+        Err(problem) => outcome("asked: ${asked}; written, not read back: ${problem}", None),
+    }
+}
+
+fn report(note: Str, last_note: Str) -> Str uses fs, time {
+    if note == last_note && set_modified(APPLIED_FILE, now_nanos()).is_ok() {
+        return last_note
+    }
+    match write_file(APPLIED_FILE, "${helper_line(note)}\n") {
+        Ok(_) => note,
+        Err(_) => last_note,
+    }
+}
+
+fn main() -> Result[Unit, Str] uses smc, fs, time {
+    let starting = "starting"
+    match write_file(APPLIED_FILE, "${helper_line(starting)}\n") {
+        Ok(_) => {},
+        Err(error) => return Err("${NOT_UNDER_LAUNCHD} (${APPLIED_FILE}: ${error})"),
+    }
+    let mut seen_modified = -2
+    let mut last_pass = monotonic_nanos() - FULL_PASS_NANOS
+    let mut last_note = starting
+    let mut foreign_seen = 0
+    let mut not_kept: Option[Firmware] = None
+    let mut change_pending = false
+    while true {
+        let modified = request_modified()
+        let now = monotonic_nanos()
+        let request_changed = modified != seen_modified
+        if request_changed || now - last_pass >= FULL_PASS_NANOS {
+            seen_modified = modified
+            last_pass = now
+            change_pending = change_pending || request_changed
+            let outcome = apply_request(change_pending, foreign_seen, not_kept)
+            change_pending = change_pending && !outcome.decided
+            foreign_seen = outcome.foreign_seen
+            not_kept = outcome.not_kept
+            last_note = report(outcome.note, last_note)
+        }
+        sleep_millis(PERIOD_MILLIS)
+    }
+}

@@ -1,0 +1,548 @@
+module plan
+
+import std.fs (FileInfo)
+
+pub const UPPER_KEY: Str = "bfD0"
+pub const LOWER_KEY: Str = "bfE0"
+pub const SWITCH_KEY: Str = "bfF0"
+pub const SWITCH_OFF: Int = 0
+pub const SWITCH_ON: Int = 2
+pub const LOWEST_UPPER: Int = 50
+pub const HIGHEST_UPPER: Int = 100
+pub const LOWEST_LOWER: Int = 30
+pub const SMALLEST_GAP: Int = 5
+pub const REQUEST_DIR: Str = "/Library/Application Support/Zattery"
+pub const REQUEST_FILE: Str = "/Library/Application Support/Zattery/wanted"
+pub const APPLIED_FILE: Str = "/Library/Application Support/Zattery/applied"
+pub const LONGEST_REQUEST: Int = 64
+pub const USAGE: Str = "usage: zattery status | zattery hold [<lower>] <upper> | zattery off"
+pub const VERSION: Str = "0.1.0"
+pub const FOREIGN_SIGHTINGS_TO_STOP: Int = 2
+pub const STOPPED_NOTE: Str = "another program writes the charge keys; Zattery stopped re-applying: remove that program, then zattery hold again"
+pub const FOREIGN_ONCE_NOTE: Str = "another program's band was replaced once under this request; a second time stops Zattery"
+pub const LOGIN_ITEMS_HINT: Str = "if zattery-helper is switched off in System Settings > General > Login Items, switch it on"
+
+pub struct Hold {
+    lower: Int,
+    upper: Int,
+}
+
+pub enum Wanted {
+    HoldAt(Hold),
+    Off,
+}
+
+pub enum Command {
+    Status,
+    Change(Wanted),
+}
+
+pub struct Firmware {
+    upper: Int,
+    lower: Int,
+    switch: Int,
+}
+
+pub struct KeyWrite {
+    key: Str,
+    data: Bytes,
+}
+
+pub fn parse_command(words: List[Str]) -> Result[Command, Str] {
+    match words.len() {
+        1 => match words[0] {
+            "status" => Ok(Status),
+            "off" => Ok(Change(Off)),
+            _ => Err(USAGE),
+        },
+        2 => if words[0] == "hold" {
+            let upper = percent(words[1])?
+            Ok(Change(HoldAt(checked_hold(upper - SMALLEST_GAP, upper)?)))
+        } else {
+            Err(USAGE)
+        },
+        3 => if words[0] == "hold" {
+            Ok(Change(HoldAt(checked_hold(percent(words[1])?, percent(words[2])?)?)))
+        } else {
+            Err(USAGE)
+        },
+        _ => Err(USAGE),
+    }
+}
+
+fn percent(word: Str) -> Result[Int, Str] {
+    match to_int(word) {
+        Some(value) => Ok(value),
+        None => Err("`${word}` is not a whole number of percent"),
+    }
+}
+
+pub fn checked_hold(lower: Int, upper: Int) -> Result[Hold, Str] {
+    if upper < LOWEST_UPPER || upper > HIGHEST_UPPER {
+        return Err("the upper bound is ${LOWEST_UPPER} to ${HIGHEST_UPPER}, not ${upper}")
+    }
+    if lower < LOWEST_LOWER {
+        return Err("the lower bound is at least ${LOWEST_LOWER}, not ${lower}")
+    }
+    if lower > upper - SMALLEST_GAP {
+        return Err("the lower bound is at most ${upper - SMALLEST_GAP} (${SMALLEST_GAP} below the upper), not ${lower}")
+    }
+    Ok(Hold { lower: lower, upper: upper })
+}
+
+pub fn request_line(wanted: Wanted) -> Str {
+    match wanted {
+        HoldAt(hold) => "hold ${hold.lower} ${hold.upper}\n",
+        Off => "off\n",
+    }
+}
+
+pub fn request_kind(info: FileInfo) -> Result[Unit, Str] {
+    if info.is_link {
+        return Err("the request file is a link")
+    }
+    if !info.is_file {
+        return Err("the request file is not a regular file")
+    }
+    Ok(())
+}
+
+pub fn parse_request(data: Bytes) -> Result[Wanted, Str] {
+    if data.len() == 0 {
+        return Err("the request file is empty: nothing asked yet")
+    }
+    if data.len() > LONGEST_REQUEST {
+        return Err("the request file is longer than ${LONGEST_REQUEST} bytes")
+    }
+    let text = match to_text(data) {
+        Some(text) => text,
+        None => return Err("the request file is not UTF-8 text"),
+    }
+    let line = if text.ends_with("\n") { text.slice(0, text.len() - 1) } else { text }
+    let words = line.split(" ")
+    if words == ["off"] {
+        return Ok(Off)
+    }
+    if words.len() == 3 && words[0] == "hold" {
+        return Ok(HoldAt(checked_hold(percent(words[1])?, percent(words[2])?)?))
+    }
+    if printable(line) {
+        return Err("the request `${line}` is neither `hold <lower> <upper>` nor `off`")
+    }
+    Err("the request is neither `hold <lower> <upper>` nor `off`, and holds characters that are not printed")
+}
+
+fn printable(line: Str) -> Bool {
+    for byte in to_bytes(line) {
+        if byte < 32 || byte > 126 {
+            return false
+        }
+    }
+    true
+}
+
+pub fn writes_for_request(data: Bytes, now: Firmware) -> Result[List[KeyWrite], Str] {
+    Ok(writes_for(parse_request(data)?, now))
+}
+
+pub fn bound_bytes(value: Int) -> Bytes {
+    le32(value)
+}
+
+pub fn switch_bytes(value: Int) -> Bytes {
+    to_bytes([value])
+}
+
+pub fn decode_firmware(upper: Bytes, lower: Bytes, switch: Bytes) -> Result[Firmware, Str] {
+    Ok(Firmware {
+        upper: decode_bound(UPPER_KEY, upper)?,
+        lower: decode_bound(LOWER_KEY, lower)?,
+        switch: decode_switch(switch)?,
+    })
+}
+
+fn decode_bound(key: Str, data: Bytes) -> Result[Int, Str] {
+    if data.len() != 4 {
+        return Err("key ${key} holds ${data.len()} bytes, not 4")
+    }
+    Ok(le32(data, 0))
+}
+
+fn decode_switch(data: Bytes) -> Result[Int, Str] {
+    if data.len() != 1 {
+        return Err("key ${SWITCH_KEY} holds ${data.len()} bytes, not 1")
+    }
+    Ok(data[0])
+}
+
+pub fn target_of(wanted: Wanted) -> Firmware {
+    match wanted {
+        HoldAt(hold) => Firmware { upper: hold.upper, lower: hold.lower, switch: SWITCH_ON },
+        Off => Firmware { upper: 0, lower: 0, switch: SWITCH_OFF },
+    }
+}
+
+pub fn writes_for(wanted: Wanted, now: Firmware) -> List[KeyWrite] {
+    let target = target_of(wanted)
+    if now == target {
+        return []
+    }
+    let switch_off = KeyWrite { key: SWITCH_KEY, data: switch_bytes(SWITCH_OFF) }
+    let bounds = [
+        KeyWrite { key: UPPER_KEY, data: bound_bytes(target.upper) },
+        KeyWrite { key: LOWER_KEY, data: bound_bytes(target.lower) },
+    ]
+    match wanted {
+        Off => [switch_off] + bounds,
+        HoldAt(_) => {
+            let switch_on = KeyWrite { key: SWITCH_KEY, data: switch_bytes(SWITCH_ON) }
+            if now.upper == target.upper && now.lower == target.lower && now.switch == SWITCH_OFF {
+                return [switch_on]
+            }
+            [switch_off] + bounds + [switch_on]
+        },
+    }
+}
+
+pub fn mismatches(target: Firmware, now: Firmware) -> List[Str] {
+    let mut keys: List[Str] = []
+    if now.upper != target.upper {
+        keys = keys.push("${UPPER_KEY} holds ${now.upper}, not ${target.upper}")
+    }
+    if now.lower != target.lower {
+        keys = keys.push("${LOWER_KEY} holds ${now.lower}, not ${target.lower}")
+    }
+    if now.switch != target.switch {
+        keys = keys.push("${SWITCH_KEY} holds ${now.switch}, not ${target.switch}")
+    }
+    keys
+}
+
+pub fn describe(now: Firmware) -> Str {
+    if now.switch == SWITCH_ON {
+        return "holding: charging stops at ${now.upper}%, starts again below ${now.lower}% (${UPPER_KEY} ${now.upper}, ${LOWER_KEY} ${now.lower}, ${SWITCH_KEY} on)"
+    }
+    if now.switch == SWITCH_OFF {
+        if now.upper == 0 && now.lower == 0 {
+            return "off: the firmware holds no band, the system's own setting decides (${SWITCH_KEY} off, both bounds 0)"
+        }
+        return "off: the firmware holds no band (${SWITCH_KEY} off; bounds left at ${UPPER_KEY} ${now.upper}, ${LOWER_KEY} ${now.lower})"
+    }
+    "unknown: ${SWITCH_KEY} holds ${now.switch}, neither off (0) nor on (2); ${UPPER_KEY} ${now.upper}, ${LOWER_KEY} ${now.lower}"
+}
+
+pub enum Found {
+    Ours,
+    Cleared,
+    Foreign,
+}
+
+pub struct Pass {
+    writes: List[KeyWrite],
+    foreign_seen: Int,
+}
+
+pub fn sort_found(target: Firmware, now: Firmware) -> Found {
+    if now == target {
+        return Ours
+    }
+    if now.switch == SWITCH_OFF || (now.upper == 0 && now.lower == 0) {
+        return Cleared
+    }
+    Foreign
+}
+
+pub fn stopped(foreign_seen: Int) -> Bool {
+    foreign_seen >= FOREIGN_SIGHTINGS_TO_STOP
+}
+
+pub fn next_pass(wanted: Wanted, now: Firmware, request_changed: Bool, foreign_seen: Int, not_kept: Option[Firmware]) -> Pass {
+    if request_changed {
+        return Pass { writes: writes_for(wanted, now), foreign_seen: 0 }
+    }
+    let unchanged = Pass { writes: [], foreign_seen: foreign_seen }
+    if wanted == Off || stopped(foreign_seen) || not_kept == Some(now) {
+        return unchanged
+    }
+    match sort_found(target_of(wanted), now) {
+        Ours => unchanged,
+        Cleared => Pass { writes: writes_for(wanted, now), foreign_seen: foreign_seen },
+        Foreign => {
+            let seen = foreign_seen + 1
+            let writes = if stopped(seen) { [] } else { writes_for(wanted, now) }
+            Pass { writes: writes, foreign_seen: seen }
+        },
+    }
+}
+
+pub fn helper_line(note: Str) -> Str {
+    "helper ${VERSION}: ${note}"
+}
+
+pub fn version_mismatch(helper_note: Str) -> Option[Str] {
+    if helper_note == "" || helper_note.starts_with(helper_line("")) {
+        return None
+    }
+    let theirs = if helper_note.starts_with("helper ") {
+        match helper_note.index_of(":") {
+            Some(end) => helper_note.slice(7, end),
+            None => "of an unknown version",
+        }
+    } else {
+        "of an earlier version"
+    }
+    Some("the helper is ${theirs} and this zattery ${VERSION}: run sudo zattery-setup install")
+}
+
+fn held(lower: Int, upper: Int) -> Command {
+    Change(HoldAt(Hold { lower: lower, upper: upper }))
+}
+
+test "the words give status, off, and a band of one or two numbers" {
+    assert parse_command(["status"]) == Ok(Status)
+    assert parse_command(["off"]) == Ok(Change(Off))
+    assert parse_command(["hold", "80"]) == Ok(held(75, 80))
+    assert parse_command(["hold", "70", "80"]) == Ok(held(70, 80))
+}
+
+test "other words are a usage error" {
+    assert parse_command([]) == Err(USAGE)
+    assert parse_command(["maintain", "80"]) == Err(USAGE)
+    assert parse_command(["hold"]) == Err(USAGE)
+    assert parse_command(["status", "now"]) == Err(USAGE)
+    assert parse_command(["hold", "60", "70", "80"]) == Err(USAGE)
+    assert parse_command(["off", "80"]) == Err(USAGE)
+}
+
+test "a bound must be a whole number" {
+    assert parse_command(["hold", "80%"]) == Err("`80%` is not a whole number of percent")
+    assert parse_command(["hold", "seventy", "80"]) == Err("`seventy` is not a whole number of percent")
+    assert parse_command(["hold", "7.5", "80"]).is_err()
+}
+
+test "the upper bound is 50 to 100" {
+    assert parse_command(["hold", "49"]) == Err("the upper bound is 50 to 100, not 49")
+    assert parse_command(["hold", "50"]) == Ok(held(45, 50))
+    assert parse_command(["hold", "100"]) == Ok(held(95, 100))
+    assert parse_command(["hold", "101"]) == Err("the upper bound is 50 to 100, not 101")
+    assert parse_command(["hold", "30", "101"]).is_err()
+    assert parse_command(["hold", "-80"]).is_err()
+}
+
+test "the lower bound is at least 30" {
+    assert parse_command(["hold", "29", "80"]) == Err("the lower bound is at least 30, not 29")
+    assert parse_command(["hold", "30", "80"]) == Ok(held(30, 80))
+    assert parse_command(["hold", "30", "50"]) == Ok(held(30, 50))
+}
+
+test "the lower bound is at least 5 below the upper" {
+    assert parse_command(["hold", "76", "80"]) == Err("the lower bound is at most 75 (5 below the upper), not 76")
+    assert parse_command(["hold", "75", "80"]) == Ok(held(75, 80))
+    assert parse_command(["hold", "80", "70"]).is_err()
+    assert parse_command(["hold", "80", "80"]).is_err()
+}
+
+test "bounds are 4 bytes little-endian and the switch one byte" {
+    assert bound_bytes(80) == b"\x50\x00\x00\x00"
+    assert bound_bytes(70) == b"\x46\x00\x00\x00"
+    assert bound_bytes(100) == b"\x64\x00\x00\x00"
+    assert bound_bytes(0) == b"\x00\x00\x00\x00"
+    assert switch_bytes(SWITCH_ON) == b"\x02"
+    assert switch_bytes(SWITCH_OFF) == b"\x00"
+}
+
+test "the three keys decode, and a wrong size names its key" {
+    assert decode_firmware(b"\x50\x00\x00\x00", b"\x46\x00\x00\x00", b"\x02") == Ok(Firmware { upper: 80, lower: 70, switch: 2 })
+    assert decode_firmware(b"\x50\x00", b"\x46\x00\x00\x00", b"\x02") == Err("key bfD0 holds 2 bytes, not 4")
+    assert decode_firmware(b"\x50\x00\x00\x00", b"\x46\x00\x00\x00\x00", b"\x02") == Err("key bfE0 holds 5 bytes, not 4")
+    assert decode_firmware(b"\x50\x00\x00\x00", b"\x46\x00\x00\x00", b"") == Err("key bfF0 holds 0 bytes, not 1")
+    assert decode_firmware(b"\x50\x00\x00\x00", b"\x46\x00\x00\x00", b"\x02\x00") == Err("key bfF0 holds 2 bytes, not 1")
+}
+
+fn firmware(upper: Int, lower: Int, switch: Int) -> Firmware {
+    Firmware { upper: upper, lower: lower, switch: switch }
+}
+
+fn put(key: Str, data: Bytes) -> KeyWrite {
+    KeyWrite { key: key, data: data }
+}
+
+test "a band already held writes nothing" {
+    assert writes_for(HoldAt(Hold { lower: 70, upper: 80 }), firmware(80, 70, 2)) == []
+    assert writes_for(Off, firmware(0, 0, 0)) == []
+}
+
+test "another band: switch off, upper, lower, switch on" {
+    assert writes_for(HoldAt(Hold { lower: 75, upper: 85 }), firmware(80, 70, 2)) == [
+        put("bfF0", b"\x00"),
+        put("bfD0", b"\x55\x00\x00\x00"),
+        put("bfE0", b"\x4b\x00\x00\x00"),
+        put("bfF0", b"\x02"),
+    ]
+}
+
+test "one bound different still rewrites both under the switch" {
+    assert writes_for(HoldAt(Hold { lower: 70, upper: 85 }), firmware(80, 70, 2)) == [
+        put("bfF0", b"\x00"),
+        put("bfD0", b"\x55\x00\x00\x00"),
+        put("bfE0", b"\x46\x00\x00\x00"),
+        put("bfF0", b"\x02"),
+    ]
+}
+
+test "the right bounds with the switch off only switch on" {
+    assert writes_for(HoldAt(Hold { lower: 70, upper: 80 }), firmware(80, 70, 0)) == [put("bfF0", b"\x02")]
+}
+
+test "an unknown switch value with the right bounds rewrites the whole band" {
+    assert writes_for(HoldAt(Hold { lower: 70, upper: 80 }), firmware(80, 70, 1)).len() == 4
+}
+
+test "a band from off writes all four" {
+    assert writes_for(HoldAt(Hold { lower: 70, upper: 80 }), firmware(0, 0, 0)).len() == 4
+}
+
+test "off: switch off, then both bounds 0" {
+    assert writes_for(Off, firmware(80, 70, 2)) == [
+        put("bfF0", b"\x00"),
+        put("bfD0", b"\x00\x00\x00\x00"),
+        put("bfE0", b"\x00\x00\x00\x00"),
+    ]
+    assert writes_for(Off, firmware(80, 70, 0)).len() == 3
+}
+
+test "the target of a band and of off" {
+    assert target_of(HoldAt(Hold { lower: 70, upper: 80 })) == firmware(80, 70, 2)
+    assert target_of(Off) == firmware(0, 0, 0)
+}
+
+test "a mismatch names each key that differs" {
+    assert mismatches(firmware(80, 70, 2), firmware(80, 70, 2)) == []
+    assert mismatches(firmware(80, 70, 2), firmware(85, 70, 0)) == ["bfD0 holds 85, not 80", "bfF0 holds 0, not 2"]
+}
+
+test "the firmware's state in words" {
+    assert describe(firmware(80, 70, 2)) == "holding: charging stops at 80%, starts again below 70% (bfD0 80, bfE0 70, bfF0 on)"
+    assert describe(firmware(0, 0, 0)) == "off: the firmware holds no band, the system's own setting decides (bfF0 off, both bounds 0)"
+    assert describe(firmware(80, 70, 0)) == "off: the firmware holds no band (bfF0 off; bounds left at bfD0 80, bfE0 70)"
+    assert describe(firmware(80, 70, 1)) == "unknown: bfF0 holds 1, neither off (0) nor on (2); bfD0 80, bfE0 70"
+}
+
+test "a request line is what parse_request reads back" {
+    assert request_line(HoldAt(Hold { lower: 70, upper: 80 })) == "hold 70 80\n"
+    assert request_line(Off) == "off\n"
+    assert parse_request(to_bytes(request_line(HoldAt(Hold { lower: 70, upper: 80 })))) == Ok(HoldAt(Hold { lower: 70, upper: 80 }))
+    assert parse_request(to_bytes(request_line(Off))) == Ok(Off)
+    assert parse_request(b"hold 30 50") == Ok(HoldAt(Hold { lower: 30, upper: 50 }))
+}
+
+test "a request is refused when empty, over 64 bytes, not text or not a line of the two forms" {
+    assert parse_request(b"") == Err("the request file is empty: nothing asked yet")
+    let longest = "hold 70 80".pad_right(64, " ")
+    assert parse_request(to_bytes(longest)) == Err("the request `${longest}` is neither `hold <lower> <upper>` nor `off`")
+    assert parse_request(to_bytes(longest + " ")) == Err("the request file is longer than 64 bytes")
+    assert parse_request(b"hold 70 \xff") == Err("the request file is not UTF-8 text")
+    assert parse_request(b"hold 80\n") == Err("the request `hold 80` is neither `hold <lower> <upper>` nor `off`")
+    assert parse_request(b"status\n").is_err()
+    assert parse_request(b"off\n\n") == Err("the request is neither `hold <lower> <upper>` nor `off`, and holds characters that are not printed")
+    assert parse_request(b"\x1b[2Joff\n") == Err("the request is neither `hold <lower> <upper>` nor `off`, and holds characters that are not printed")
+    assert parse_request(b" off\n").is_err()
+    assert parse_request(b"hold  70 80\n").is_err()
+    assert parse_request(b"maintain 70 80\n").is_err()
+}
+
+test "a request outside the bounds is refused like the command" {
+    assert parse_request(b"hold 29 80\n") == Err("the lower bound is at least 30, not 29")
+    assert parse_request(b"hold 10 20\n").is_err()
+    assert parse_request(b"hold 78 80\n").is_err()
+    assert parse_request(b"hold 70 101\n").is_err()
+}
+
+fn info(is_file: Bool, is_dir: Bool, is_link: Bool) -> FileInfo {
+    FileInfo { size: 11, modified_nanos: 0, mode: 420, is_file: is_file, is_dir: is_dir, is_link: is_link }
+}
+
+test "only a regular file is read as a request" {
+    assert request_kind(info(true, false, false)) == Ok(())
+    assert request_kind(info(false, false, true)) == Err("the request file is a link")
+    assert request_kind(info(false, true, false)) == Err("the request file is not a regular file")
+    assert request_kind(info(false, false, false)) == Err("the request file is not a regular file")
+}
+
+test "the helper's decision: a request and the firmware's keys give the writes" {
+    assert writes_for_request(b"hold 70 80\n", firmware(80, 70, 2)) == Ok([])
+    assert writes_for_request(b"off\n", firmware(80, 70, 2)).map(fn(writes) { writes.len() }) == Ok(3)
+    assert writes_for_request(b"hold 75 85\n", firmware(80, 70, 2)).map(fn(writes) { writes.len() }) == Ok(4)
+    assert writes_for_request(b"", firmware(80, 70, 2)).is_err()
+    assert writes_for_request(b"hold 10 20\n", firmware(80, 70, 2)).is_err()
+}
+
+fn held_band(lower: Int, upper: Int) -> Wanted {
+    HoldAt(Hold { lower: lower, upper: upper })
+}
+
+test "the keys sort into ours, cleared and another program's band" {
+    let target = firmware(80, 70, 2)
+    assert sort_found(target, firmware(80, 70, 2)) == Ours
+    assert sort_found(target, firmware(80, 70, 0)) == Cleared
+    assert sort_found(target, firmware(0, 0, 0)) == Cleared
+    assert sort_found(target, firmware(0, 0, 2)) == Cleared
+    assert sort_found(target, firmware(85, 75, 0)) == Cleared
+    assert sort_found(target, firmware(80, 70, 1)) == Foreign
+    assert sort_found(target, firmware(0, 0, 1)) == Cleared
+    assert sort_found(target, firmware(85, 70, 2)) == Foreign
+    assert sort_found(target, firmware(60, 55, 2)) == Foreign
+}
+
+test "a changed request is written whatever the keys hold, and starts the count over" {
+    let pass = next_pass(held_band(70, 80), firmware(60, 55, 2), true, 1, None)
+    assert pass.writes.len() == 4
+    assert pass.foreign_seen == 0
+    let stopped_before = next_pass(held_band(70, 80), firmware(60, 55, 2), true, 2, None)
+    assert stopped_before.writes.len() == 4
+    assert stopped_before.foreign_seen == 0
+    assert next_pass(Off, firmware(80, 70, 2), true, 2, None).writes.len() == 3
+}
+
+test "our band held writes nothing, a cleared one is always re-applied" {
+    assert next_pass(held_band(70, 80), firmware(80, 70, 2), false, 0, None) == Pass { writes: [], foreign_seen: 0 }
+    for round in range(0, 5) {
+        let pass = next_pass(held_band(70, 80), firmware(0, 0, 0), false, 1, None)
+        assert pass.writes.len() == 4
+        assert pass.foreign_seen == 1
+    }
+    assert next_pass(held_band(70, 80), firmware(80, 70, 0), false, 1, None).writes == [put("bfF0", b"\x02")]
+}
+
+test "the first foreign band is re-applied, the second stops re-applying" {
+    let first = next_pass(held_band(70, 80), firmware(60, 55, 2), false, 0, None)
+    assert first.writes.len() == 4
+    assert first.foreign_seen == 1
+    let second = next_pass(held_band(70, 80), firmware(60, 55, 2), false, first.foreign_seen, None)
+    assert second.writes == []
+    assert stopped(second.foreign_seen)
+    let after = next_pass(held_band(70, 80), firmware(0, 0, 0), false, second.foreign_seen, None)
+    assert after.writes == []
+    assert after.foreign_seen == second.foreign_seen
+}
+
+test "what the firmware kept of our own write is left alone, not counted as another program's" {
+    let kept = firmware(80, 72, 2)
+    assert next_pass(held_band(70, 80), kept, false, 0, Some(kept)) == Pass { writes: [], foreign_seen: 0 }
+    assert next_pass(held_band(70, 80), firmware(60, 55, 2), false, 0, Some(kept)).foreign_seen == 1
+    assert next_pass(held_band(75, 85), kept, true, 1, Some(kept)).writes.len() == 4
+}
+
+test "off is written once when asked, then the keys are left alone" {
+    assert next_pass(Off, firmware(80, 70, 2), false, 0, None) == Pass { writes: [], foreign_seen: 0 }
+    assert next_pass(Off, firmware(60, 55, 2), false, 1, None) == Pass { writes: [], foreign_seen: 1 }
+}
+
+test "the helper's line carries its version, and status names a different one" {
+    assert helper_line("asked: off") == "helper 0.1.0: asked: off"
+    assert version_mismatch(helper_line("asked: off")) == None
+    assert version_mismatch("") == None
+    assert version_mismatch("helper 0.2.0: asked: off") == Some("the helper is 0.2.0 and this zattery 0.1.0: run sudo zattery-setup install")
+    assert version_mismatch("asked: hold 70 80; firmware: holding") == Some("the helper is of an earlier version and this zattery 0.1.0: run sudo zattery-setup install")
+    assert version_mismatch("helper starting") == Some("the helper is of an unknown version and this zattery 0.1.0: run sudo zattery-setup install")
+}

@@ -1,0 +1,116 @@
+module zattery
+
+import std.io (print, eprint)
+import std.env (args, exit)
+import std.fs (exists, read_file, stat, write_file)
+import std.time (now_nanos, sleep_millis)
+import plan (Command, Wanted, Firmware, USAGE, REQUEST_FILE, APPLIED_FILE, LOGIN_ITEMS_HINT, parse_command, version_mismatch, request_line, writes_for, target_of, mismatches, describe)
+import keys (read_firmware, write_all)
+import request (read_request)
+
+const HELPER_WAIT_SECONDS: Int = 10
+const HELPER_SILENT_NANOS: Int = 180_000_000_000
+const INSTALL_HINT: Str = "sudo zattery-setup install"
+
+fn helper_state() -> Str uses fs, time {
+    let info = match stat(APPLIED_FILE) {
+        Ok(info) => info,
+        Err(_) => return "helper: no answer yet (${APPLIED_FILE} missing); if it is not running: ${LOGIN_ITEMS_HINT}, or run ${INSTALL_HINT}",
+    }
+    let note = match read_file(APPLIED_FILE) {
+        Ok(text) => text.trim(),
+        Err(error) => return "helper: ${APPLIED_FILE}: ${error}",
+    }
+    let silent = now_nanos() - info.modified_nanos
+    if silent > HELPER_SILENT_NANOS {
+        return "helper: no word for ${silent / 60_000_000_000} minutes (just after a wake that is normal; otherwise it is not running: ${LOGIN_ITEMS_HINT}, or run ${INSTALL_HINT}); its last word: ${note}"
+    }
+    match version_mismatch(note) {
+        Some(problem) => "helper: ${note}\n${problem}",
+        None => "helper: ${note}",
+    }
+}
+
+fn asked_state(now: Firmware) -> Str uses fs {
+    match read_request(REQUEST_FILE) {
+        Ok(Off) => "asked: off (the helper writes it once when asked, then leaves the keys to the system)",
+        Ok(wanted) => {
+            let wrong = mismatches(target_of(wanted), now)
+            if wrong.len() == 0 {
+                "asked: ${request_line(wanted).trim()}, and the firmware holds it"
+            } else {
+                "asked: ${request_line(wanted).trim()}, not held yet: ${wrong.join(", ")}"
+            }
+        },
+        Err(problem) => "asked: nothing usable: ${problem}",
+    }
+}
+
+fn ask_helper(wanted: Wanted) -> Result[Unit, Str] uses io, smc, fs, time {
+    match write_file(REQUEST_FILE, request_line(wanted)) {
+        Ok(_) => {},
+        Err(error) => return Err("cannot write ${REQUEST_FILE} (${error}): it belongs to the user who installed the helper; others use sudo"),
+    }
+    let target = target_of(wanted)
+    for second in range(0, HELPER_WAIT_SECONDS + 1) {
+        let now = read_firmware()?
+        if mismatches(target, now).len() == 0 {
+            print(describe(now))
+            return Ok(())
+        }
+        if second < HELPER_WAIT_SECONDS {
+            sleep_millis(1_000)
+        }
+    }
+    Err("asked, but the firmware does not hold it after ${HELPER_WAIT_SECONDS} seconds; ${helper_state()}")
+}
+
+fn change_directly(wanted: Wanted) -> Result[Unit, Str] uses io, smc {
+    let before = read_firmware()?
+    let writes = writes_for(wanted, before)
+    if writes.len() == 0 {
+        print("already held, nothing written")
+        print(describe(before))
+        return Ok(())
+    }
+    match write_all(writes) {
+        Ok(_) => {},
+        Err(problem) => {
+            eprint(problem)
+            return Err("the firmware now holds: ${describe(read_firmware()?)}")
+        },
+    }
+    let after = read_firmware()?
+    let wrong = mismatches(target_of(wanted), after)
+    if wrong.len() > 0 {
+        return Err("the firmware did not keep what was written: ${wrong.join(", ")}")
+    }
+    print(describe(after))
+    Ok(())
+}
+
+fn main() -> Result[Unit, Str] uses io, env, smc, fs, time {
+    let command = match parse_command(args()) {
+        Ok(command) => command,
+        Err(problem) => {
+            eprint(problem)
+            if problem != USAGE {
+                eprint(USAGE)
+            }
+            exit(2)
+        },
+    }
+    let helper_installed = exists(REQUEST_FILE)
+    match command {
+        Status => {
+            let now = read_firmware()?
+            print(describe(now))
+            if helper_installed {
+                print(asked_state(now))
+                print(helper_state())
+            }
+            Ok(())
+        },
+        Change(wanted) => if helper_installed { ask_helper(wanted) } else { change_directly(wanted) },
+    }
+}

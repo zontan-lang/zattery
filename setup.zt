@@ -1,0 +1,440 @@
+module setup
+
+import std.io (print, eprint)
+import std.env (args, exit, getenv)
+import std.fs (is_dir, list_dir, stat, lstat, make_dir, read_bytes, write_bytes, write_file, set_mode, rename, remove_file, remove_dir)
+import std.process (run, command)
+import std.time (sleep_millis)
+import plan (REQUEST_DIR, REQUEST_FILE, APPLIED_FILE, LOGIN_ITEMS_HINT, VERSION, request_line)
+import request (read_request)
+
+const USAGE: Str = "usage: sudo zattery-setup install | sudo zattery-setup remove"
+const SETUP_NAME: Str = "/zattery-setup"
+const REQUEST_PARENT: Str = "/Library/Application Support"
+const STAT: Str = "/usr/bin/stat"
+const HELPER_DIR: Str = "/Library/PrivilegedHelperTools"
+const HELPER_PATH: Str = "/Library/PrivilegedHelperTools/zattery-helper"
+const LABEL: Str = "io.github.zontan-lang.zattery.helper"
+const PLIST_PATH: Str = "/Library/LaunchDaemons/io.github.zontan-lang.zattery.helper.plist"
+const LAUNCHCTL: Str = "/bin/launchctl"
+const CHOWN: Str = "/usr/sbin/chown"
+const EXECUTABLE_MODE: Int = 493
+const READABLE_MODE: Int = 420
+
+pub fn plist_text() -> Str {
+    [
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>",
+        "<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">",
+        "<plist version=\"1.0\">",
+        "<dict>",
+        "    <key>Label</key>",
+        "    <string>${LABEL}</string>",
+        "    <key>ProgramArguments</key>",
+        "    <array>",
+        "        <string>${HELPER_PATH}</string>",
+        "    </array>",
+        "    <key>RunAtLoad</key>",
+        "    <true/>",
+        "    <key>KeepAlive</key>",
+        "    <true/>",
+        "    <key>ProcessType</key>",
+        "    <string>Background</string>",
+        "</dict>",
+        "</plist>",
+        "",
+    ].join("\n")
+}
+
+pub struct Programs {
+    zattery: Str,
+    helper: Str,
+}
+
+pub fn programs_beside(sudo_command: Option[Str]) -> Result[Programs, Str] {
+    let text = match sudo_command {
+        Some(text) => text,
+        None => return Err("SUDO_COMMAND is not set: run sudo zattery-setup install from your own shell"),
+    }
+    let refused = Err("sudo ran `${text}`, not zattery-setup install or remove: run sudo zattery-setup install from your own shell, not from sudo -s, sudo -i, sudo env or a root shell")
+    let mut path = ""
+    for verb in [" install", " remove"] {
+        if text.ends_with(verb) {
+            path = text.slice(0, text.len() - verb.len())
+        }
+    }
+    if !path.ends_with(SETUP_NAME) {
+        return refused
+    }
+    let dir = path.slice(0, path.len() - SETUP_NAME.len())
+    Ok(Programs { zattery: "${dir}/zattery", helper: "${dir}/zattery-helper" })
+}
+
+fn digits(text: Str) -> Bool {
+    if text == "" {
+        return false
+    }
+    for c in text.chars() {
+        if !is_digit(c) {
+            return false
+        }
+    }
+    true
+}
+
+pub fn owner_ids(uid: Option[Str], gid: Option[Str]) -> Result[Str, Str] {
+    let usage = "run it with sudo from the account that will ask for bands, not from root itself"
+    let uid = match uid {
+        Some(uid) => uid,
+        None => return Err("SUDO_UID is not set: ${usage}"),
+    }
+    let gid = match gid {
+        Some(gid) => gid,
+        None => return Err("SUDO_GID is not set: ${usage}"),
+    }
+    if !digits(uid) || !digits(gid) {
+        return Err("SUDO_UID `${uid}` and SUDO_GID `${gid}` must be numbers: ${usage}")
+    }
+    match to_int(uid) {
+        Some(0) => return Err("SUDO_UID is 0: ${usage}"),
+        None => return Err("SUDO_UID `${uid}` is too large: ${usage}"),
+        Some(_) => {},
+    }
+    Ok("${uid}:${gid}")
+}
+
+fn writable_by_others(mode: Str) -> Bool {
+    if mode.len() < 2 || !digits(mode) {
+        return true
+    }
+    for c in [mode.slice(mode.len() - 2, mode.len() - 1), mode.slice(mode.len() - 1, mode.len())] {
+        if (to_int(c).unwrap_or(7) / 2) % 2 == 1 {
+            return true
+        }
+    }
+    false
+}
+
+pub fn parent_problem(parent: Str, stat_text: Str) -> Option[Str] {
+    let words = stat_text.trim().split(" ")
+    let safe = words.len() == 3 && words[0] == "0" && words[2] == "Directory" && !writable_by_others(words[1])
+    if safe {
+        return None
+    }
+    Some("${parent} must be a directory owned by root and writable by no group or other (owner, mode, type: ${stat_text.trim()}); Zattery's request directory would not be safe in it")
+}
+
+pub fn previous_owner(stat_text: Str, uid: Str, user: Str) -> Option[Str] {
+    let words = stat_text.trim().split(" ")
+    if words.len() != 2 || words[0] == uid || words[0] == "0" {
+        return None
+    }
+    Some("the request file belonged to ${words[1]} (uid ${words[0]}); it now belongs to ${user} (uid ${uid}), and ${words[1]} asks with sudo zattery")
+}
+
+pub fn unasked_band(status_text: Str, kept: Str) -> Option[Str] {
+    if kept != "" || !status_text.starts_with("holding:") {
+        return None
+    }
+    Some("the firmware holds a band nobody asked Zattery for: possibly another charge limiter's; remove that limiter first, or Zattery stops re-applying when it writes again")
+}
+
+fn step(what: Str, outcome: Result[Unit, Str]) -> Result[Unit, Str] {
+    match outcome {
+        Ok(_) => Ok(()),
+        Err(problem) => Err("${what}: ${problem}"),
+    }
+}
+
+fn shown[T, E](outcome: Result[T, E]) -> Result[T, Str] {
+    match outcome {
+        Ok(value) => Ok(value),
+        Err(error) => Err("${error}"),
+    }
+}
+
+fn tool(program: Str, words: List[Str]) -> Result[Str, Str] uses process {
+    let output = run(program, words)?
+    if output.status != 0 {
+        return Err("${program} ${words.join(" ")} exited with ${output.status}: ${output.stderr.trim()}")
+    }
+    Ok(output.stdout)
+}
+
+fn require_root() -> Result[Unit, Str] uses process {
+    if tool("/usr/bin/id", ["-u"])?.trim() != "0" {
+        return Err("zattery-setup needs root: run it with sudo")
+    }
+    Ok(())
+}
+
+fn require_built(path: Str) -> Result[Unit, Str] uses fs {
+    match stat(path) {
+        Ok(info) => if info.is_file { Ok(()) } else { Err("${path} is not a regular file") },
+        Err(_) => Err("there is no ${path}: zattery-setup looks for zattery and zattery-helper beside itself"),
+    }
+}
+
+fn find_programs() -> Result[Programs, Str] uses env, fs {
+    let programs = programs_beside(getenv("SUDO_COMMAND"))?
+    require_built(programs.zattery)?
+    require_built(programs.helper)?
+    Ok(programs)
+}
+
+fn require_safe_parent() -> Result[Unit, Str] uses process {
+    match parent_problem(REQUEST_PARENT, tool(STAT, ["-f", "%u %Lp %HT", REQUEST_PARENT])?) {
+        Some(problem) => Err(problem),
+        None => Ok(()),
+    }
+}
+
+fn status_gate(zattery: Str) -> Result[Str, Str] uses process {
+    match tool(zattery, ["status"]) {
+        Ok(text) => Ok(text),
+        Err(problem) => Err("${problem}\nZattery cannot work on this Mac; nothing was installed"),
+    }
+}
+
+fn stop_helper() -> Unit uses io, process {
+    match run(LAUNCHCTL, ["bootout", "system/${LABEL}"]) {
+        Ok(output) => if output.status == 0 {
+            print("stopped the running helper")
+        },
+        Err(_) => {},
+    }
+}
+
+fn start_helper() -> Result[Unit, Str] uses process, time {
+    match tool(LAUNCHCTL, ["bootstrap", "system", PLIST_PATH]) {
+        Ok(_) => Ok(()),
+        Err(_) => {
+            sleep_millis(2_000)
+            match tool(LAUNCHCTL, ["bootstrap", "system", PLIST_PATH]) {
+                Ok(_) => Ok(()),
+                Err(problem) => Err("${problem}; ${LOGIN_ITEMS_HINT}, then rerun sudo zattery-setup install"),
+            }
+        },
+    }
+}
+
+fn copy_helper(built: Str) -> Result[Unit, Str] uses fs {
+    let image = shown(read_bytes(built))?
+    if !is_dir(HELPER_DIR) {
+        shown(make_dir(HELPER_DIR))?
+    }
+    let fresh = "${HELPER_PATH}.new"
+    let _ = remove_file(fresh)
+    shown(write_bytes(fresh, image))?
+    shown(set_mode(fresh, EXECUTABLE_MODE))?
+    shown(rename(fresh, HELPER_PATH))
+}
+
+fn request_dir_problem() -> Result[Unit, Str] uses fs {
+    match lstat(REQUEST_DIR) {
+        Ok(info) => if !info.is_dir || info.is_link {
+            return Err("${REQUEST_DIR} exists and is not a directory")
+        },
+        Err(_) => return Ok(()),
+    }
+    for name in shown(list_dir(REQUEST_DIR))? {
+        if name != "wanted" && name != "applied" {
+            return Err("${REQUEST_DIR} holds ${name}, which Zattery did not put there; look at it and remove it first")
+        }
+    }
+    Ok(())
+}
+
+fn make_request_dir() -> Result[Unit, Str] uses fs, process {
+    request_dir_problem()?
+    if lstat(REQUEST_DIR).is_err() {
+        shown(make_dir(REQUEST_DIR))?
+    }
+    let _ = tool(CHOWN, ["-h", "root:wheel", REQUEST_DIR])?
+    shown(set_mode(REQUEST_DIR, EXECUTABLE_MODE))?
+    request_dir_problem()?
+    remove_if_there(APPLIED_FILE)
+}
+
+fn make_request_file(owner: Str, user: Str) -> Result[Str, Str] uses io, fs, process {
+    let kept = match read_request(REQUEST_FILE) {
+        Ok(wanted) => request_line(wanted),
+        Err(_) => "",
+    }
+    match lstat(REQUEST_FILE) {
+        Ok(_) => {
+            let uid = owner.split(":")[0]
+            match tool(STAT, ["-f", "%u %Su", REQUEST_FILE]) {
+                Ok(text) => match previous_owner(text, uid, user) {
+                    Some(note) => print(note),
+                    None => {},
+                },
+                Err(_) => {},
+            }
+            shown(remove_file(REQUEST_FILE))?
+        },
+        Err(_) => {},
+    }
+    shown(write_file(REQUEST_FILE, kept))?
+    let _ = tool(CHOWN, ["-h", owner, REQUEST_FILE])?
+    shown(set_mode(REQUEST_FILE, READABLE_MODE))?
+    Ok(kept.trim())
+}
+
+fn write_plist() -> Result[Unit, Str] uses fs {
+    shown(write_file(PLIST_PATH, plist_text()))?
+    shown(set_mode(PLIST_PATH, READABLE_MODE))
+}
+
+fn install() -> Result[Unit, Str] uses io, env, fs, process, time {
+    require_root()?
+    let programs = find_programs()?
+    let owner = owner_ids(getenv("SUDO_UID"), getenv("SUDO_GID"))?
+    let user = getenv("SUDO_USER").unwrap_or("uid ${owner}")
+    require_safe_parent()?
+    let status = status_gate(programs.zattery)?
+    request_dir_problem()?
+    stop_helper()
+    step("copying the helper to ${HELPER_PATH}", copy_helper(programs.helper))?
+    step("making ${REQUEST_DIR}", make_request_dir())?
+    let kept = match make_request_file(owner, user) {
+        Ok(kept) => kept,
+        Err(problem) => return Err("making ${REQUEST_FILE}: ${problem}"),
+    }
+    step("writing ${PLIST_PATH}", write_plist())?
+    step("starting the helper (rerun install)", start_helper())?
+    print("installed Zattery ${VERSION}: ${HELPER_PATH}, started by launchd from ${PLIST_PATH}")
+    print("requests: ${REQUEST_FILE}, owned by ${user}")
+    if kept == "" {
+        print("nothing asked yet: the firmware keeps its band until `zattery hold` or `zattery off` (no sudo needed now)")
+    } else {
+        print("kept the earlier request: ${kept}")
+    }
+    print(status.trim().split("\n")[0])
+    match unasked_band(status, kept) {
+        Some(note) => print(note),
+        None => {},
+    }
+    Ok(())
+}
+
+fn remove_if_there(path: Str) -> Result[Unit, Str] uses fs {
+    match lstat(path) {
+        Ok(_) => step("removing ${path}", shown(remove_file(path))),
+        Err(_) => Ok(()),
+    }
+}
+
+fn uninstall() -> Result[Unit, Str] uses io, env, fs, process {
+    require_root()?
+    let programs = find_programs()?
+    stop_helper()
+    let mut problems: List[Str] = []
+    for path in [REQUEST_FILE, HELPER_PATH, PLIST_PATH, APPLIED_FILE] {
+        match remove_if_there(path) {
+            Ok(_) => {},
+            Err(problem) => problems = problems.push(problem),
+        }
+    }
+    if is_dir(REQUEST_DIR) {
+        match shown(remove_dir(REQUEST_DIR)) {
+            Ok(_) => {},
+            Err(problem) => problems = problems.push("removing ${REQUEST_DIR}: ${problem}"),
+        }
+    }
+    let mut off_command = command(programs.zattery, ["off"])
+    off_command.show_output = true
+    match run(off_command) {
+        Ok(off) => if off.status != 0 {
+            problems = problems.push("`zattery off` exited with ${off.status}: the firmware may still hold a band (see `zattery status`)")
+        },
+        Err(problem) => problems = problems.push("`zattery off` did not run: ${problem}"),
+    }
+    if problems.len() > 0 {
+        return Err(problems.join("; "))
+    }
+    print("removed the helper, its launchd file and ${REQUEST_DIR}; no band left in the firmware")
+    Ok(())
+}
+
+fn main() -> Result[Unit, Str] uses io, env, fs, process, time {
+    match args() {
+        ["install"] => install(),
+        ["remove"] => uninstall(),
+        _ => {
+            eprint(USAGE)
+            exit(2)
+        },
+    }
+}
+
+test "the launchd file names the label, the helper's path and keeps it running" {
+    let text = plist_text()
+    assert text.contains("<string>io.github.zontan-lang.zattery.helper</string>")
+    assert text.contains("<string>/Library/PrivilegedHelperTools/zattery-helper</string>")
+    assert text.contains("<key>RunAtLoad</key>\n    <true/>")
+    assert text.contains("<key>KeepAlive</key>\n    <true/>")
+    assert text.contains("<string>Background</string>")
+}
+
+fn beside(dir: Str) -> Result[Programs, Str] {
+    Ok(Programs { zattery: "${dir}/zattery", helper: "${dir}/zattery-helper" })
+}
+
+test "the programs are looked for beside the path sudo ran" {
+    assert programs_beside(Some("/opt/homebrew/bin/zattery-setup install")) == beside("/opt/homebrew/bin")
+    assert programs_beside(Some("/usr/local/zattery/zattery-setup remove")) == beside("/usr/local/zattery")
+    assert programs_beside(Some("./zattery-setup install")) == beside(".")
+    assert programs_beside(Some("/Users/a b/My Tools/zattery-setup install")) == beside("/Users/a b/My Tools")
+}
+
+test "a SUDO_COMMAND of another form fails closed" {
+    assert programs_beside(None).is_err()
+    assert programs_beside(Some("/bin/zsh")).is_err()
+    assert programs_beside(Some("/bin/zsh -c zattery-setup install")).is_err()
+    assert programs_beside(Some("/usr/bin/env zattery-setup install")).is_err()
+    assert programs_beside(Some("/opt/homebrew/bin/zattery-setup")).is_err()
+    assert programs_beside(Some("/opt/homebrew/bin/zattery-setup status")).is_err()
+    assert programs_beside(Some("/opt/homebrew/bin/zattery install")).is_err()
+    assert programs_beside(Some("zattery-setup install")).is_err()
+    assert programs_beside(Some("")).is_err()
+}
+
+test "the owner of the request file is two numbers and not root" {
+    assert owner_ids(Some("501"), Some("20")) == Ok("501:20")
+    assert owner_ids(Some("0"), Some("0")).is_err()
+    assert owner_ids(Some("00"), Some("20")).is_err()
+    assert owner_ids(Some("hung"), Some("20")).is_err()
+    assert owner_ids(Some("501"), Some("staff")).is_err()
+    assert owner_ids(Some(""), Some("20")).is_err()
+    assert owner_ids(Some("-1"), Some("20")).is_err()
+    assert owner_ids(Some("99999999999999999999999"), Some("20")).is_err()
+    assert owner_ids(None, Some("20")).is_err()
+    assert owner_ids(Some("501"), None).is_err()
+}
+
+test "the request directory's parent is root's and writable by no group or other" {
+    let parent = "/Library/Application Support"
+    assert parent_problem(parent, "0 755 Directory\n") == None
+    assert parent_problem(parent, "0 555 Directory") == None
+    assert parent_problem(parent, "0 775 Directory").is_some()
+    assert parent_problem(parent, "0 757 Directory").is_some()
+    assert parent_problem(parent, "0 777 Directory").is_some()
+    assert parent_problem(parent, "0 735 Directory").is_some()
+    assert parent_problem(parent, "501 755 Directory").is_some()
+    assert parent_problem(parent, "0 755 Symbolic Link").is_some()
+    assert parent_problem(parent, "0 7x5 Directory").is_some()
+    assert parent_problem(parent, "").is_some()
+}
+
+test "install names the earlier owner of the request file" {
+    assert previous_owner("501 hung\n", "501", "hung") == None
+    assert previous_owner("502 lan\n", "501", "hung") == Some("the request file belonged to lan (uid 502); it now belongs to hung (uid 501), and lan asks with sudo zattery")
+    assert previous_owner("", "501", "hung") == None
+    assert previous_owner("0 root\n", "501", "hung") == None
+}
+
+test "a band with no request is named as possibly another limiter's" {
+    assert unasked_band("holding: charging stops at 80%", "").is_some()
+    assert unasked_band("holding: charging stops at 80%", "hold 70 80") == None
+    assert unasked_band("off: the firmware holds no band", "") == None
+}

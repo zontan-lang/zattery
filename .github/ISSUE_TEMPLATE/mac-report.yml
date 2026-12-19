@@ -1,0 +1,47 @@
+name: Mac report
+description: Tell whether Zattery holds a band on your Mac
+title: "Mac report: <model>, macOS <version>"
+labels: ["mac report"]
+body:
+  - type: input
+    id: model
+    attributes:
+      label: Model
+      description: Output of `sysctl hw.model`
+    validations:
+      required: true
+  - type: input
+    id: macos
+    attributes:
+      label: macOS version
+      description: Output of `sw_vers -productVersion`
+    validations:
+      required: true
+  - type: textarea
+    id: status-before
+    attributes:
+      label: zattery status before a hold
+      description: Output of `zattery status`
+      render: text
+    validations:
+      required: true
+  - type: textarea
+    id: status-after
+    attributes:
+      label: zattery status after a hold
+      description: Run `zattery hold 70 80`, then `zattery status`, and paste both outputs
+      render: text
+  - type: textarea
+    id: pmset
+    attributes:
+      label: pmset an hour later
+      description: Output of `pmset -g batt` about an hour after the hold, on power
+      render: text
+  - type: checkboxes
+    id: held
+    attributes:
+      label: What held
+      options:
+        - label: The band held while awake on power
+        - label: The band held after a night asleep
+        - label: The band held after a restart

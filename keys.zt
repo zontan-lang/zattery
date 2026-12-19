@@ -1,0 +1,35 @@
+module keys
+
+import std.smc (SmcError, read_smc_key, write_smc_key)
+import plan (Firmware, KeyWrite, UPPER_KEY, LOWER_KEY, SWITCH_KEY, decode_firmware)
+
+fn smc_problem(key: Str, error: SmcError) -> Str {
+    match error {
+        NeedsRoot => "changing the charge band needs root: run it with sudo, or install the helper (sudo zattery-setup install)",
+        SmcUnavailable => "this machine has no SMC: Zattery needs an Apple silicon Mac",
+        NoSuchKey => "this Mac has no key ${key}: its firmware has no charge band Zattery knows",
+        NotGranted => "key ${key} is outside this program's --allow-smc list",
+        _ => "the SMC refused key ${key}: ${error}",
+    }
+}
+
+fn read_key(key: Str) -> Result[Bytes, Str] uses smc {
+    match read_smc_key(key) {
+        Ok(data) => Ok(data),
+        Err(error) => Err(smc_problem(key, error)),
+    }
+}
+
+pub fn read_firmware() -> Result[Firmware, Str] uses smc {
+    decode_firmware(read_key(UPPER_KEY)?, read_key(LOWER_KEY)?, read_key(SWITCH_KEY)?)
+}
+
+pub fn write_all(writes: List[KeyWrite]) -> Result[Unit, Str] uses smc {
+    for write in writes {
+        match write_smc_key(write.key, write.data) {
+            Ok(_) => {},
+            Err(error) => return Err(smc_problem(write.key, error)),
+        }
+    }
+    Ok(())
+}
