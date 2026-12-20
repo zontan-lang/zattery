@@ -48,6 +48,7 @@ pub fn plist_text() -> Str {
 pub struct Programs {
     zattery: Str,
     helper: Str,
+    menu: Str,
 }
 
 pub fn programs_beside(sudo_command: Option[Str]) -> Result[Programs, Str] {
@@ -66,7 +67,7 @@ pub fn programs_beside(sudo_command: Option[Str]) -> Result[Programs, Str] {
         return refused
     }
     let dir = path.slice(0, path.len() - SETUP_NAME.len())
-    Ok(Programs { zattery: "${dir}/zattery", helper: "${dir}/zattery-helper" })
+    Ok(Programs { zattery: "${dir}/zattery", helper: "${dir}/zattery-helper", menu: "${dir}/zattery-menu" })
 }
 
 fn digits(text: Str) -> Bool {
@@ -204,29 +205,33 @@ fn stop_helper() -> Unit uses io, process {
     }
 }
 
-fn start_helper() -> Result[Unit, Str] uses process, time {
-    match tool(LAUNCHCTL, ["bootstrap", "system", PLIST_PATH]) {
+fn bootstrap(domain: Str, plist: Str, hint: Str) -> Result[Unit, Str] uses process, time {
+    match tool(LAUNCHCTL, ["bootstrap", domain, plist]) {
         Ok(_) => Ok(()),
         Err(_) => {
             sleep_millis(2_000)
-            match tool(LAUNCHCTL, ["bootstrap", "system", PLIST_PATH]) {
+            match tool(LAUNCHCTL, ["bootstrap", domain, plist]) {
                 Ok(_) => Ok(()),
-                Err(problem) => Err("${problem}; ${LOGIN_ITEMS_HINT}, then rerun sudo zattery-setup install"),
+                Err(problem) => Err("${problem}; ${hint}, then rerun sudo zattery-setup install"),
             }
         },
     }
 }
 
-fn copy_helper(built: Str) -> Result[Unit, Str] uses fs {
+fn start_helper() -> Result[Unit, Str] uses process, time {
+    bootstrap("system", PLIST_PATH, LOGIN_ITEMS_HINT)
+}
+
+fn copy_program(built: Str, installed: Str) -> Result[Unit, Str] uses fs {
     let image = shown(read_bytes(built))?
     if !is_dir(HELPER_DIR) {
         shown(make_dir(HELPER_DIR))?
     }
-    let fresh = "${HELPER_PATH}.new"
+    let fresh = "${installed}.new"
     let _ = remove_file(fresh)
     shown(write_bytes(fresh, image))?
     shown(set_mode(fresh, EXECUTABLE_MODE))?
-    shown(rename(fresh, HELPER_PATH))
+    shown(rename(fresh, installed))
 }
 
 fn request_dir_problem() -> Result[Unit, Str] uses fs {
@@ -294,7 +299,7 @@ fn install() -> Result[Unit, Str] uses io, env, fs, process, time {
     let status = status_gate(programs.zattery)?
     request_dir_problem()?
     stop_helper()
-    step("copying the helper to ${HELPER_PATH}", copy_helper(programs.helper))?
+    step("copying the helper to ${HELPER_PATH}", copy_program(programs.helper, HELPER_PATH))?
     step("making ${REQUEST_DIR}", make_request_dir())?
     let kept = match make_request_file(owner, user) {
         Ok(kept) => kept,
@@ -302,6 +307,9 @@ fn install() -> Result[Unit, Str] uses io, env, fs, process, time {
     }
     step("writing ${PLIST_PATH}", write_plist())?
     step("starting the helper (rerun install)", start_helper())?
+    if require_built(programs.menu).is_ok() {
+        print("the menu bar item does not start at login: start it from your own account, no sudo, with nohup \"${programs.menu}\" >/dev/null 2>&1 &")
+    }
     print("installed Zattery ${VERSION}: ${HELPER_PATH}, started by launchd from ${PLIST_PATH}")
     print("requests: ${REQUEST_FILE}, owned by ${user}")
     if kept == "" {
@@ -352,7 +360,7 @@ fn uninstall() -> Result[Unit, Str] uses io, env, fs, process {
     if problems.len() > 0 {
         return Err(problems.join("; "))
     }
-    print("removed the helper, its launchd file and ${REQUEST_DIR}; no band left in the firmware")
+    print("removed the helper, its launchd file and ${REQUEST_DIR}; a running menu bar item quits within about 10 seconds; no band left in the firmware")
     Ok(())
 }
 
@@ -377,7 +385,7 @@ test "the launchd file names the label, the helper's path and keeps it running" 
 }
 
 fn beside(dir: Str) -> Result[Programs, Str] {
-    Ok(Programs { zattery: "${dir}/zattery", helper: "${dir}/zattery-helper" })
+    Ok(Programs { zattery: "${dir}/zattery", helper: "${dir}/zattery-helper", menu: "${dir}/zattery-menu" })
 }
 
 test "the programs are looked for beside the path sudo ran" {

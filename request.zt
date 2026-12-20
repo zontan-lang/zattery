@@ -1,7 +1,7 @@
 module request
 
 import std.fs (FsError, lstat, open, read_at, close, write_file, symlink, remove_file, make_dir)
-import plan (Wanted, Hold, LONGEST_REQUEST, request_kind, parse_request)
+import plan (Wanted, Hold, Once, LONGEST_REQUEST, request_kind, request_line, parse_request)
 
 pub fn read_request(path: Str) -> Result[Wanted, Str] uses fs {
     let info = match lstat(path) {
@@ -22,6 +22,13 @@ pub fn read_request(path: Str) -> Result[Wanted, Str] uses fs {
     }
 }
 
+pub fn write_request(path: Str, wanted: Wanted) -> Result[Unit, Str] uses fs {
+    match write_file(path, request_line(wanted)) {
+        Ok(_) => Ok(()),
+        Err(error) => Err("cannot write ${path} (${error}): it belongs to the user who installed the helper; others use sudo"),
+    }
+}
+
 const SCRATCH: Str = "zattery-request-test"
 
 fn scratch(name: Str) -> Str uses fs {
@@ -37,6 +44,14 @@ test "a request file of one line is read" uses fs {
     assert read_request(path) == Ok(HoldAt(Hold { lower: 70, upper: 80 }))
     assert write_file(path, "off\n").is_ok()
     assert read_request(path) == Ok(Off)
+}
+
+test "a request written is the request read, and a path that cannot be written says whose it is" uses fs {
+    let path = scratch("written")
+    let full = FullOnce(Once { band: Hold { lower: 70, upper: 80 }, plugged: true })
+    assert write_request(path, full) == Ok(())
+    assert read_request(path) == Ok(full)
+    assert write_request("${SCRATCH}/no-such-directory/wanted", Off).is_err()
 }
 
 test "a missing, empty or long request file is refused" uses fs {

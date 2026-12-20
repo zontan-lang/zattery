@@ -1,0 +1,95 @@
+module menu
+
+import std.desktop (Shell, ShellEvent, open_shell, next_event_within, set_status)
+import std.fs (is_dir, stat, read_file)
+import std.process (run, command)
+import std.time (now_nanos)
+import plan (Wanted, REQUEST_DIR, REQUEST_FILE, APPLIED_FILE, HELPER_SILENT_NANOS)
+import request (read_request, write_request)
+import menu_plan (Power, Pick, Seen, Menu, IOREG, IOREG_ARGS, IOREG_MILLIS, REFRESH_MILLIS, NOT_THE_OWNER, power_source, way_back, back_if_unchanged, watches_power, menu_for, entries_of, pick_at)
+
+fn helper_note() -> Str uses fs {
+    match read_file(APPLIED_FILE) {
+        Ok(text) => text.trim(),
+        Err(_) => "",
+    }
+}
+
+fn helper_silent() -> Bool uses fs, time {
+    match stat(APPLIED_FILE) {
+        Ok(info) => now_nanos() - info.modified_nanos > HELPER_SILENT_NANOS,
+        Err(_) => true,
+    }
+}
+
+fn look(write_problem: Str) -> Seen uses fs, time {
+    Seen {
+        request: read_request(REQUEST_FILE),
+        helper_note: helper_note(),
+        helper_silent: helper_silent(),
+        write_problem: write_problem,
+    }
+}
+
+fn power_now() -> Power uses process {
+    let mut asked = command(IOREG, IOREG_ARGS)
+    asked.timeout_millis = IOREG_MILLIS
+    match run(asked) {
+        Ok(output) => if output.timed_out { UnknownPower } else { power_source(output.stdout) },
+        Err(_) => UnknownPower,
+    }
+}
+
+fn ask(wanted: Wanted) -> Str uses fs {
+    match write_request(REQUEST_FILE, wanted) {
+        Ok(_) => "",
+        Err(_) => NOT_THE_OWNER,
+    }
+}
+
+fn come_back(request: Result[Wanted, Str]) -> Option[Str] uses fs, process {
+    let wanted = match request {
+        Ok(wanted) => wanted,
+        Err(_) => return None,
+    }
+    let next = way_back(wanted, power_now())
+    if next == None {
+        return None
+    }
+    match back_if_unchanged(wanted, next, read_request(REQUEST_FILE)) {
+        Some(back) => Some(ask(back)),
+        None => None,
+    }
+}
+
+fn main() -> Result[Unit, Str] uses desktop, fs, process, time {
+    let shell = open_shell()?
+    let mut shown: Option[Menu] = None
+    let mut write_problem = ""
+    let mut power_due = true
+    while is_dir(REQUEST_DIR) {
+        let request = read_request(REQUEST_FILE)
+        if power_due && watches_power(request) {
+            match come_back(request) {
+                Some(problem) => write_problem = problem,
+                None => {},
+            }
+        }
+        power_due = false
+        let menu = menu_for(look(write_problem))
+        if shown != Some(menu) {
+            set_status(shell, menu.title, entries_of(menu))
+            shown = Some(menu)
+        }
+        match next_event_within(shell, REFRESH_MILLIS) {
+            None => power_due = true,
+            Some(MenuPicked(index)) => match pick_at(menu, index) {
+                Ask(wanted) => write_problem = ask(wanted),
+                Quit => return Ok(()),
+                Nothing => {},
+            },
+            _ => {},
+        }
+    }
+    Ok(())
+}

@@ -15,11 +15,16 @@ pub const REQUEST_DIR: Str = "/Library/Application Support/Zattery"
 pub const REQUEST_FILE: Str = "/Library/Application Support/Zattery/wanted"
 pub const APPLIED_FILE: Str = "/Library/Application Support/Zattery/applied"
 pub const LONGEST_REQUEST: Int = 64
-pub const USAGE: Str = "usage: zattery status | zattery hold [<lower>] <upper> | zattery off"
-pub const VERSION: Str = "0.1.0"
+pub const USAGE: Str = "usage: zattery status | zattery hold [<lower>] <upper> | zattery full | zattery off"
+pub const VERSION: Str = "0.2.0"
 pub const FOREIGN_SIGHTINGS_TO_STOP: Int = 2
 pub const STOPPED_NOTE: Str = "another program writes the charge keys; Zattery stopped re-applying: remove that program, then zattery hold again"
 pub const FOREIGN_ONCE_NOTE: Str = "another program's band was replaced once under this request; a second time stops Zattery"
+pub const HELPER_SILENT_NANOS: Int = 180_000_000_000
+pub const PLUGGED_MARK: Str = "plugged"
+pub const REQUEST_FORMS: Str = "`hold <lower> <upper>`, `full <lower> <upper>` nor `off`"
+pub const FULL_NEEDS_HELPER: Str = "zattery full needs the helper to bring the band back: sudo zattery-setup install; without it, zattery off charges to full"
+pub const FULL_NEEDS_BAND: Str = "no band to come back to; zattery off already charges to full"
 pub const LOGIN_ITEMS_HINT: Str = "if zattery-helper is switched off in System Settings > General > Login Items, switch it on"
 
 pub struct Hold {
@@ -27,14 +32,27 @@ pub struct Hold {
     upper: Int,
 }
 
+pub struct Once {
+    band: Hold,
+    plugged: Bool,
+}
+
 pub enum Wanted {
     HoldAt(Hold),
+    FullOnce(Once),
     Off,
 }
 
 pub enum Command {
     Status,
     Change(Wanted),
+    AskFull,
+}
+
+pub enum FullAnswer {
+    Refused(Str),
+    AlreadyAsked(Str),
+    Write(Wanted),
 }
 
 pub struct Firmware {
@@ -53,6 +71,7 @@ pub fn parse_command(words: List[Str]) -> Result[Command, Str] {
         1 => match words[0] {
             "status" => Ok(Status),
             "off" => Ok(Change(Off)),
+            "full" => Ok(AskFull),
             _ => Err(USAGE),
         },
         2 => if words[0] == "hold" {
@@ -93,8 +112,34 @@ pub fn checked_hold(lower: Int, upper: Int) -> Result[Hold, Str] {
 pub fn request_line(wanted: Wanted) -> Str {
     match wanted {
         HoldAt(hold) => "hold ${hold.lower} ${hold.upper}\n",
+        FullOnce(once) => "${full_words(once)}\n",
         Off => "off\n",
     }
+}
+
+fn full_words(once: Once) -> Str {
+    let asked = "full ${once.band.lower} ${once.band.upper}"
+    if once.plugged { "${asked} ${PLUGGED_MARK}" } else { asked }
+}
+
+pub fn full_from(helper_installed: Bool, helper_note: Str, request: Result[Wanted, Str]) -> FullAnswer {
+    if !helper_installed {
+        return Refused(FULL_NEEDS_HELPER)
+    }
+    match version_mismatch(helper_note) {
+        Some(problem) => return Refused(problem),
+        None => {},
+    }
+    match request {
+        Ok(HoldAt(band)) => Write(FullOnce(Once { band: band, plugged: false })),
+        Ok(FullOnce(once)) => AlreadyAsked("already asked: ${full_words(once)}"),
+        _ => Refused(FULL_NEEDS_BAND),
+    }
+}
+
+pub fn full_status(once: Once) -> Str {
+    let band = "hold ${once.band.lower} ${once.band.upper}"
+    "full once, then ${band}: the band comes back when zattery-menu sees the Mac on battery; without the menu: zattery ${band}"
 }
 
 pub fn request_kind(info: FileInfo) -> Result[Unit, Str] {
@@ -126,10 +171,14 @@ pub fn parse_request(data: Bytes) -> Result[Wanted, Str] {
     if words.len() == 3 && words[0] == "hold" {
         return Ok(HoldAt(checked_hold(percent(words[1])?, percent(words[2])?)?))
     }
-    if printable(line) {
-        return Err("the request `${line}` is neither `hold <lower> <upper>` nor `off`")
+    let plugged = words.len() == 4 && words[3] == PLUGGED_MARK
+    if (words.len() == 3 || plugged) && words[0] == "full" {
+        return Ok(FullOnce(Once { band: checked_hold(percent(words[1])?, percent(words[2])?)?, plugged: plugged }))
     }
-    Err("the request is neither `hold <lower> <upper>` nor `off`, and holds characters that are not printed")
+    if printable(line) {
+        return Err("the request `${line}` is neither ${REQUEST_FORMS}")
+    }
+    Err("the request is neither ${REQUEST_FORMS}, and holds characters that are not printed")
 }
 
 fn printable(line: Str) -> Bool {
@@ -178,7 +227,14 @@ fn decode_switch(data: Bytes) -> Result[Int, Str] {
 pub fn target_of(wanted: Wanted) -> Firmware {
     match wanted {
         HoldAt(hold) => Firmware { upper: hold.upper, lower: hold.lower, switch: SWITCH_ON },
-        Off => Firmware { upper: 0, lower: 0, switch: SWITCH_OFF },
+        _ => Firmware { upper: 0, lower: 0, switch: SWITCH_OFF },
+    }
+}
+
+pub fn keeps_a_band(wanted: Wanted) -> Bool {
+    match wanted {
+        HoldAt(_) => true,
+        _ => false,
     }
 }
 
@@ -192,16 +248,14 @@ pub fn writes_for(wanted: Wanted, now: Firmware) -> List[KeyWrite] {
         KeyWrite { key: UPPER_KEY, data: bound_bytes(target.upper) },
         KeyWrite { key: LOWER_KEY, data: bound_bytes(target.lower) },
     ]
-    match wanted {
-        Off => [switch_off] + bounds,
-        HoldAt(_) => {
-            let switch_on = KeyWrite { key: SWITCH_KEY, data: switch_bytes(SWITCH_ON) }
-            if now.upper == target.upper && now.lower == target.lower && now.switch == SWITCH_OFF {
-                return [switch_on]
-            }
-            [switch_off] + bounds + [switch_on]
-        },
+    if !keeps_a_band(wanted) {
+        return [switch_off] + bounds
     }
+    let switch_on = KeyWrite { key: SWITCH_KEY, data: switch_bytes(SWITCH_ON) }
+    if now.upper == target.upper && now.lower == target.lower && now.switch == SWITCH_OFF {
+        return [switch_on]
+    }
+    [switch_off] + bounds + [switch_on]
 }
 
 pub fn mismatches(target: Firmware, now: Firmware) -> List[Str] {
@@ -261,7 +315,7 @@ pub fn next_pass(wanted: Wanted, now: Firmware, request_changed: Bool, foreign_s
         return Pass { writes: writes_for(wanted, now), foreign_seen: 0 }
     }
     let unchanged = Pass { writes: [], foreign_seen: foreign_seen }
-    if wanted == Off || stopped(foreign_seen) || not_kept == Some(now) {
+    if !keeps_a_band(wanted) || stopped(foreign_seen) || not_kept == Some(now) {
         return unchanged
     }
     match sort_found(target_of(wanted), now) {
@@ -303,6 +357,7 @@ test "the words give status, off, and a band of one or two numbers" {
     assert parse_command(["off"]) == Ok(Change(Off))
     assert parse_command(["hold", "80"]) == Ok(held(75, 80))
     assert parse_command(["hold", "70", "80"]) == Ok(held(70, 80))
+    assert parse_command(["full"]) == Ok(AskFull)
 }
 
 test "other words are a usage error" {
@@ -312,6 +367,8 @@ test "other words are a usage error" {
     assert parse_command(["status", "now"]) == Err(USAGE)
     assert parse_command(["hold", "60", "70", "80"]) == Err(USAGE)
     assert parse_command(["off", "80"]) == Err(USAGE)
+    assert parse_command(["full", "80"]) == Err(USAGE)
+    assert parse_command(["full", "70", "80"]) == Err(USAGE)
 }
 
 test "a bound must be a whole number" {
@@ -436,16 +493,74 @@ test "a request line is what parse_request reads back" {
     assert parse_request(b"hold 30 50") == Ok(HoldAt(Hold { lower: 30, upper: 50 }))
 }
 
-test "a request is refused when empty, over 64 bytes, not text or not a line of the two forms" {
+fn full(lower: Int, upper: Int, plugged: Bool) -> Wanted {
+    FullOnce(Once { band: Hold { lower: lower, upper: upper }, plugged: plugged })
+}
+
+test "full once carries the band to come back to, and the mark once power was seen" {
+    assert request_line(full(70, 80, false)) == "full 70 80\n"
+    assert request_line(full(70, 80, true)) == "full 70 80 plugged\n"
+    assert parse_request(b"full 70 80\n") == Ok(full(70, 80, false))
+    assert parse_request(b"full 70 80 plugged\n") == Ok(full(70, 80, true))
+    assert parse_request(b"full 30 50") == Ok(full(30, 50, false))
+}
+
+test "a bound with a sign or leading zeros is read in full once as it is in a band, as 0.1.0 read it" {
+    assert parse_request(b"hold +70 080\n") == Ok(HoldAt(Hold { lower: 70, upper: 80 }))
+    assert parse_request(b"full +70 080\n") == Ok(full(70, 80, false))
+    assert parse_request(b"full +70 080 plugged\n") == Ok(full(70, 80, true))
+    assert parse_request(b"full -70 80\n") == parse_request(b"hold -70 80\n")
+}
+
+test "a full request of another shape or outside the bounds is refused" {
+    assert parse_request(b"full\n") == Err("the request `full` is neither ${REQUEST_FORMS}")
+    assert parse_request(b"full 80\n").is_err()
+    assert parse_request(b"\n").is_err()
+    assert parse_request(b"full 70 80 unplugged\n").is_err()
+    assert parse_request(b"full 70 80 plugged plugged\n").is_err()
+    assert parse_request(b"full 70 80 \n").is_err()
+    assert parse_request(b"hold 70 80 plugged\n").is_err()
+    assert parse_request(b"full 29 80\n") == Err("the lower bound is at least 30, not 29")
+    assert parse_request(b"full 70 101 plugged\n").is_err()
+}
+
+test "full once clears the band as off does, once, and is no band for the helper to keep" {
+    for wanted in [full(70, 80, false), full(70, 80, true)] {
+        assert target_of(wanted) == target_of(Off)
+        assert writes_for(wanted, firmware(80, 70, 2)) == writes_for(Off, firmware(80, 70, 2))
+        assert writes_for(wanted, firmware(0, 0, 0)) == []
+        assert next_pass(wanted, firmware(80, 70, 2), true, 1, None) == next_pass(Off, firmware(80, 70, 2), true, 1, None)
+        assert next_pass(wanted, firmware(80, 70, 2), false, 0, None) == Pass { writes: [], foreign_seen: 0 }
+        assert next_pass(wanted, firmware(60, 55, 2), false, 1, None) == Pass { writes: [], foreign_seen: 1 }
+    }
+}
+
+test "zattery full takes the band from the request and writes only to a helper of its own version" {
+    let ours = helper_line("asked: hold 70 80")
+    assert full_from(true, ours, Ok(held_band(70, 80))) == Write(full(70, 80, false))
+    assert full_from(true, "", Ok(held_band(70, 80))) == Write(full(70, 80, false))
+    assert full_from(false, ours, Ok(held_band(70, 80))) == Refused(FULL_NEEDS_HELPER)
+    assert full_from(true, "helper 0.1.0: asked: hold 70 80", Ok(held_band(70, 80))) == Refused("the helper is 0.1.0 and this zattery 0.2.0: run sudo zattery-setup install")
+    assert full_from(true, ours, Ok(Off)) == Refused(FULL_NEEDS_BAND)
+    assert full_from(true, ours, Err("the request file is empty: nothing asked yet")) == Refused(FULL_NEEDS_BAND)
+    assert full_from(true, ours, Ok(full(70, 80, false))) == AlreadyAsked("already asked: full 70 80")
+    assert full_from(true, ours, Ok(full(70, 80, true))) == AlreadyAsked("already asked: full 70 80 plugged")
+}
+
+test "status under full once names the band and the way back without the menu" {
+    assert full_status(Once { band: Hold { lower: 70, upper: 80 }, plugged: true }) == "full once, then hold 70 80: the band comes back when zattery-menu sees the Mac on battery; without the menu: zattery hold 70 80"
+}
+
+test "a request is refused when empty, over 64 bytes, not text or not a line of the three forms" {
     assert parse_request(b"") == Err("the request file is empty: nothing asked yet")
     let longest = "hold 70 80".pad_right(64, " ")
-    assert parse_request(to_bytes(longest)) == Err("the request `${longest}` is neither `hold <lower> <upper>` nor `off`")
+    assert parse_request(to_bytes(longest)) == Err("the request `${longest}` is neither ${REQUEST_FORMS}")
     assert parse_request(to_bytes(longest + " ")) == Err("the request file is longer than 64 bytes")
     assert parse_request(b"hold 70 \xff") == Err("the request file is not UTF-8 text")
-    assert parse_request(b"hold 80\n") == Err("the request `hold 80` is neither `hold <lower> <upper>` nor `off`")
+    assert parse_request(b"hold 80\n") == Err("the request `hold 80` is neither ${REQUEST_FORMS}")
     assert parse_request(b"status\n").is_err()
-    assert parse_request(b"off\n\n") == Err("the request is neither `hold <lower> <upper>` nor `off`, and holds characters that are not printed")
-    assert parse_request(b"\x1b[2Joff\n") == Err("the request is neither `hold <lower> <upper>` nor `off`, and holds characters that are not printed")
+    assert parse_request(b"off\n\n") == Err("the request is neither ${REQUEST_FORMS}, and holds characters that are not printed")
+    assert parse_request(b"\x1b[2Joff\n") == Err("the request is neither ${REQUEST_FORMS}, and holds characters that are not printed")
     assert parse_request(b" off\n").is_err()
     assert parse_request(b"hold  70 80\n").is_err()
     assert parse_request(b"maintain 70 80\n").is_err()
@@ -539,10 +654,10 @@ test "off is written once when asked, then the keys are left alone" {
 }
 
 test "the helper's line carries its version, and status names a different one" {
-    assert helper_line("asked: off") == "helper 0.1.0: asked: off"
+    assert helper_line("asked: off") == "helper 0.2.0: asked: off"
     assert version_mismatch(helper_line("asked: off")) == None
     assert version_mismatch("") == None
-    assert version_mismatch("helper 0.2.0: asked: off") == Some("the helper is 0.2.0 and this zattery 0.1.0: run sudo zattery-setup install")
-    assert version_mismatch("asked: hold 70 80; firmware: holding") == Some("the helper is of an earlier version and this zattery 0.1.0: run sudo zattery-setup install")
-    assert version_mismatch("helper starting") == Some("the helper is of an unknown version and this zattery 0.1.0: run sudo zattery-setup install")
+    assert version_mismatch("helper 0.1.0: asked: off") == Some("the helper is 0.1.0 and this zattery 0.2.0: run sudo zattery-setup install")
+    assert version_mismatch("asked: hold 70 80; firmware: holding") == Some("the helper is of an earlier version and this zattery 0.2.0: run sudo zattery-setup install")
+    assert version_mismatch("helper starting") == Some("the helper is of an unknown version and this zattery 0.2.0: run sudo zattery-setup install")
 }

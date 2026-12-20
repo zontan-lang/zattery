@@ -1,0 +1,385 @@
+module menu_plan
+
+import std.desktop (MenuEntry, MenuItem)
+import plan (Wanted, Hold, Once, FullAnswer, STOPPED_NOTE, full_from, helper_line, version_mismatch)
+
+pub const IOREG: Str = "/usr/sbin/ioreg"
+pub const IOREG_ARGS: List[Str] = ["-rn", "AppleSmartBattery", "-d1"]
+pub const REFRESH_MILLIS: Int = 5_000
+pub const IOREG_MILLIS: Int = 5_000
+pub const LONGEST_HELPER_WORD: Int = 60
+pub const NO_HELPER_WORD: Str = "helper: no answer yet"
+pub const NOT_THE_OWNER: Str = "the band belongs to another user: sudo zattery"
+const CONNECTED_KEY: Str = "\"ExternalConnected\" = "
+
+pub enum Power {
+    Ac,
+    Battery,
+    UnknownPower,
+}
+
+pub enum Pick {
+    Ask(Wanted),
+    Quit,
+    Nothing,
+}
+
+pub struct Seen {
+    request: Result[Wanted, Str],
+    helper_note: Str,
+    helper_silent: Bool,
+    write_problem: Str,
+}
+
+pub struct Row {
+    entry: MenuEntry,
+    pick: Pick,
+}
+
+pub struct Menu {
+    title: Str,
+    rows: List[Row],
+}
+
+pub fn power_source(ioreg_text: Str) -> Power {
+    let answers = ioreg_text.split("\n").map(fn(line: Str) { line.trim() }).filter(fn(line: Str) { line.starts_with(CONNECTED_KEY) })
+    if answers.len() != 1 {
+        return UnknownPower
+    }
+    let answer = answers[0].slice(CONNECTED_KEY.len(), answers[0].len())
+    if answer == "Yes" {
+        return Ac
+    }
+    if answer == "No" {
+        return Battery
+    }
+    UnknownPower
+}
+
+pub fn way_back(wanted: Wanted, power: Power) -> Option[Wanted] {
+    let once = match wanted {
+        FullOnce(once) => once,
+        _ => return None,
+    }
+    match power {
+        Ac => if once.plugged { None } else { Some(FullOnce(Once { band: once.band, plugged: true })) },
+        Battery => if once.plugged { Some(HoldAt(once.band)) } else { None },
+        UnknownPower => None,
+    }
+}
+
+pub fn back_if_unchanged(applied_to: Wanted, next: Option[Wanted], read_again: Result[Wanted, Str]) -> Option[Wanted] {
+    if read_again != Ok(applied_to) {
+        return None
+    }
+    next
+}
+
+pub fn watches_power(request: Result[Wanted, Str]) -> Bool {
+    match request {
+        Ok(FullOnce(_)) => true,
+        _ => false,
+    }
+}
+
+fn band_words(band: Hold) -> Str {
+    "${band.lower}–${band.upper}"
+}
+
+pub fn title_of(seen: Seen) -> Str {
+    let asked = match seen.request {
+        Ok(HoldAt(band)) => band_words(band),
+        Ok(FullOnce(_)) => "full",
+        Ok(Off) => "off",
+        Err(_) => "?",
+    }
+    let alarm = if seen.helper_silent || seen.helper_note.contains(STOPPED_NOTE) { "!" } else { "" }
+    "Z ${asked}${alarm}"
+}
+
+fn first_word(seen: Seen) -> Str {
+    if seen.write_problem != "" {
+        return seen.write_problem
+    }
+    if seen.helper_note == "" {
+        return NO_HELPER_WORD
+    }
+    match version_mismatch(seen.helper_note) {
+        Some(problem) => return problem,
+        None => {},
+    }
+    if seen.helper_note.len() <= LONGEST_HELPER_WORD {
+        return seen.helper_note
+    }
+    seen.helper_note.slice(0, LONGEST_HELPER_WORD)
+}
+
+fn row(title: Str, checked: Bool, pick: Pick) -> Row {
+    Row { entry: Item(MenuItem { title: title, checked: checked }), pick: pick }
+}
+
+fn line() -> Row {
+    Row { entry: Separator, pick: Nothing }
+}
+
+fn presets() -> List[Hold] {
+    [Hold { lower: 50, upper: 60 }, Hold { lower: 70, upper: 80 }, Hold { lower: 80, upper: 90 }]
+}
+
+fn hold_row(band: Hold, request: Result[Wanted, Str]) -> Row {
+    row("Hold ${band_words(band)}%", request == Ok(HoldAt(band)), Ask(HoldAt(band)))
+}
+
+fn asked_band(request: Result[Wanted, Str]) -> Option[Hold] {
+    match request {
+        Ok(HoldAt(band)) => Some(band),
+        Ok(FullOnce(once)) => Some(once.band),
+        _ => None,
+    }
+}
+
+fn full_row(seen: Seen) -> Row {
+    let pick = match full_from(true, seen.helper_note, seen.request) {
+        Write(wanted) => Ask(wanted),
+        _ => Nothing,
+    }
+    row("Charge to full once", watches_power(seen.request), pick)
+}
+
+fn other_band_rows(request: Result[Wanted, Str]) -> List[Row] {
+    let none: List[Row] = []
+    match asked_band(request) {
+        Some(band) => if presets().contains(band) { none } else { [line(), hold_row(band, request)] },
+        None => none,
+    }
+}
+
+pub fn menu_for(seen: Seen) -> Menu {
+    let mut rows = [row(first_word(seen), false, Nothing), line()]
+    for band in presets() {
+        rows = rows.push(hold_row(band, seen.request))
+    }
+    rows = rows + [full_row(seen), row("Off (no limit)", seen.request == Ok(Off), Ask(Off)), line(), row("Quit Zattery menu", false, Quit)]
+    Menu { title: title_of(seen), rows: rows + other_band_rows(seen.request) }
+}
+
+pub fn entries_of(menu: Menu) -> List[MenuEntry] {
+    menu.rows.map(fn(shown: Row) { shown.entry })
+}
+
+pub fn pick_at(menu: Menu, index: Int) -> Pick {
+    if index < 0 || index >= menu.rows.len() {
+        return Nothing
+    }
+    menu.rows[index].pick
+}
+
+fn held(lower: Int, upper: Int) -> Wanted {
+    HoldAt(Hold { lower: lower, upper: upper })
+}
+
+fn full(lower: Int, upper: Int, plugged: Bool) -> Wanted {
+    FullOnce(Once { band: Hold { lower: lower, upper: upper }, plugged: plugged })
+}
+
+fn seen(request: Result[Wanted, Str]) -> Seen {
+    Seen { request: request, helper_note: helper_line("asked: hold 70 80; firmware: holding"), helper_silent: false, write_problem: "" }
+}
+
+fn titles(menu: Menu) -> List[Str] {
+    menu.rows.map(fn(shown: Row) {
+        match shown.entry {
+            Item(item) => if item.checked { "[x] ${item.title}" } else { item.title },
+            Separator => "---",
+        }
+    })
+}
+
+test "the battery's ExternalConnected line in ioreg names the power source" {
+    let battery = fn(connected: Str) { "+-o AppleSmartBattery  <class AppleSmartBattery>\n    {\n      \"AppleRawExternalConnected\" = No\n      \"ExternalConnected\" = ${connected}\n      \"FedDetails\" = ({\"FedExternalConnected\"=1})\n    }\n" }
+    assert power_source(battery("Yes")) == Ac
+    assert power_source(battery("No")) == Battery
+    assert power_source(battery("Maybe")) == UnknownPower
+    assert power_source("      \"AppleRawExternalConnected\" = Yes\n") == UnknownPower
+    assert power_source("${battery("Yes")}${battery("No")}") == UnknownPower
+    assert power_source("Now drawing from 'AC Power'\n") == UnknownPower
+    assert power_source("") == UnknownPower
+}
+
+test "full once is marked on power and goes back to its band on battery after that, with nothing remembered" {
+    assert way_back(full(70, 80, false), Ac) == Some(full(70, 80, true))
+    assert way_back(full(70, 80, false), Battery) == None
+    assert way_back(full(70, 80, true), Battery) == Some(held(70, 80))
+    assert way_back(full(70, 80, true), Ac) == None
+    assert way_back(full(70, 80, false), UnknownPower) == None
+    assert way_back(full(70, 80, true), UnknownPower) == None
+}
+
+test "a band or off is never changed by the power source, and only full once looks at it" {
+    for power in [Ac, Battery, UnknownPower] {
+        assert way_back(held(70, 80), power) == None
+        assert way_back(Off, power) == None
+    }
+    assert watches_power(Ok(full(70, 80, false)))
+    assert !watches_power(Ok(held(70, 80)))
+    assert !watches_power(Ok(Off))
+    assert !watches_power(Err("no request"))
+}
+
+test "the title names the program and the request, with a mark when the helper is silent or has stopped" {
+    assert title_of(seen(Ok(held(70, 80)))) == "Z 70–80"
+    assert title_of(seen(Ok(full(70, 80, true)))) == "Z full"
+    assert title_of(seen(Ok(Off))) == "Z off"
+    assert title_of(seen(Err("the request file is empty: nothing asked yet"))) == "Z ?"
+    let mut silent = seen(Ok(held(70, 80)))
+    silent.helper_silent = true
+    assert title_of(silent) == "Z 70–80!"
+    let mut stopped = seen(Ok(held(70, 80)))
+    stopped.helper_note = helper_line("asked: hold 70 80; ${STOPPED_NOTE}")
+    assert title_of(stopped) == "Z 70–80!"
+}
+
+test "the menu under a preset band" {
+    assert titles(menu_for(seen(Ok(held(70, 80))))) == [
+        "helper 0.2.0: asked: hold 70 80; firmware: holding",
+        "---",
+        "Hold 50–60%",
+        "[x] Hold 70–80%",
+        "Hold 80–90%",
+        "Charge to full once",
+        "Off (no limit)",
+        "---",
+        "Quit Zattery menu",
+    ]
+}
+
+test "another band is shown below Quit, so no row above it moves, and each pick is the row shown" {
+    let menu = menu_for(seen(Ok(held(60, 75))))
+    assert titles(menu) == [
+        "helper 0.2.0: asked: hold 70 80; firmware: holding",
+        "---",
+        "Hold 50–60%",
+        "Hold 70–80%",
+        "Hold 80–90%",
+        "Charge to full once",
+        "Off (no limit)",
+        "---",
+        "Quit Zattery menu",
+        "---",
+        "[x] Hold 60–75%",
+    ]
+    assert pick_at(menu, 0) == Nothing
+    assert pick_at(menu, 1) == Nothing
+    assert pick_at(menu, 2) == Ask(held(50, 60))
+    assert pick_at(menu, 4) == Ask(held(80, 90))
+    assert pick_at(menu, 5) == Ask(full(60, 75, false))
+    assert pick_at(menu, 6) == Ask(Off)
+    assert pick_at(menu, 7) == Nothing
+    assert pick_at(menu, 8) == Quit
+    assert pick_at(menu, 9) == Nothing
+    assert pick_at(menu, 10) == Ask(held(60, 75))
+    assert pick_at(menu, 11) == Nothing
+    assert pick_at(menu, -1) == Nothing
+    let preset = menu_for(seen(Ok(held(70, 80))))
+    assert pick_at(preset, 5) == Ask(full(70, 80, false))
+    assert pick_at(preset, 8) == Quit
+    assert pick_at(preset, 9) == Nothing
+}
+
+fn full_once_place(pick: Pick) -> Bool {
+    match pick {
+        Nothing => true,
+        Ask(FullOnce(_)) => true,
+        _ => false,
+    }
+}
+
+fn band_place(pick: Pick) -> Bool {
+    match pick {
+        Ask(HoldAt(_)) => true,
+        _ => false,
+    }
+}
+
+test "every request state gives each pick the same place, so a pick from a menu replaced while open stays right" {
+    let mut older = seen(Ok(held(70, 80)))
+    older.helper_note = "helper 0.1.0: asked: hold 70 80"
+    let mut foreign = seen(Ok(held(60, 75)))
+    foreign.write_problem = NOT_THE_OWNER
+    let states = [
+        seen(Ok(held(70, 80))),
+        seen(Ok(held(60, 75))),
+        seen(Ok(full(70, 80, false))),
+        seen(Ok(full(60, 75, true))),
+        seen(Ok(Off)),
+        seen(Err("nothing asked yet")),
+        older,
+        foreign,
+    ]
+    for state in states {
+        let menu = menu_for(state)
+        assert menu.rows.len() == 9 || menu.rows.len() == 11
+        for index in [0, 1, 7] {
+            assert pick_at(menu, index) == Nothing
+        }
+        assert pick_at(menu, 2) == Ask(held(50, 60))
+        assert pick_at(menu, 3) == Ask(held(70, 80))
+        assert pick_at(menu, 4) == Ask(held(80, 90))
+        assert full_once_place(pick_at(menu, 5))
+        assert titles(menu)[5].ends_with("Charge to full once")
+        assert pick_at(menu, 6) == Ask(Off)
+        assert pick_at(menu, 8) == Quit
+        if menu.rows.len() == 11 {
+            assert pick_at(menu, 9) == Nothing
+            assert band_place(pick_at(menu, 10))
+        }
+    }
+}
+
+test "under full once the entry is checked, picking it again changes nothing, and its band is offered below Quit" {
+    let menu = menu_for(seen(Ok(full(70, 80, true))))
+    assert titles(menu).slice(2, 7) == ["Hold 50–60%", "Hold 70–80%", "Hold 80–90%", "[x] Charge to full once", "Off (no limit)"]
+    assert menu.rows.len() == 9
+    assert pick_at(menu, 5) == Nothing
+    assert pick_at(menu, 3) == Ask(held(70, 80))
+    let other = menu_for(seen(Ok(full(60, 75, false))))
+    assert titles(other).slice(8, 11) == ["Quit Zattery menu", "---", "Hold 60–75%"]
+    assert pick_at(other, 10) == Ask(held(60, 75))
+}
+
+test "with no band to come back to the full once entry is there and does nothing" {
+    assert titles(menu_for(seen(Ok(Off)))).slice(2, 7) == ["Hold 50–60%", "Hold 70–80%", "Hold 80–90%", "Charge to full once", "[x] Off (no limit)"]
+    assert titles(menu_for(seen(Err("nothing asked yet")))).slice(2, 7) == ["Hold 50–60%", "Hold 70–80%", "Hold 80–90%", "Charge to full once", "Off (no limit)"]
+    assert pick_at(menu_for(seen(Ok(Off))), 5) == Nothing
+    assert pick_at(menu_for(seen(Err("nothing asked yet"))), 5) == Nothing
+}
+
+test "full once is not asked of a helper of another version, and the first entry says so in full" {
+    let mut older = seen(Ok(held(70, 80)))
+    older.helper_note = "helper 0.1.0: asked: hold 70 80"
+    assert pick_at(menu_for(older), 5) == Nothing
+    assert pick_at(menu_for(older), 2) == Ask(held(50, 60))
+    assert titles(menu_for(older))[0] == "the helper is 0.1.0 and this zattery 0.2.0: run sudo zattery-setup install"
+}
+
+test "the way back is written only over the request it was worked out from" {
+    let marked = full(70, 80, true)
+    assert back_if_unchanged(marked, Some(held(70, 80)), Ok(marked)) == Some(held(70, 80))
+    assert back_if_unchanged(marked, None, Ok(marked)) == None
+    assert back_if_unchanged(marked, Some(held(70, 80)), Ok(held(50, 60))) == None
+    assert back_if_unchanged(marked, Some(held(70, 80)), Ok(full(70, 80, false))) == None
+    assert back_if_unchanged(marked, Some(held(70, 80)), Ok(Off)) == None
+    assert back_if_unchanged(marked, Some(held(70, 80)), Err("there is no request file")) == None
+}
+
+test "the first entry is the helper's last word cut short, or why the band cannot be changed here" {
+    let mut long = seen(Ok(held(70, 80)))
+    long.helper_note = "helper 0.2.0: asked: hold 70 80; firmware: holding: charging stops at 80%, starts again below 70%"
+    assert titles(menu_for(long))[0] == "helper 0.2.0: asked: hold 70 80; firmware: holding: charging"
+    let mut none = seen(Ok(held(70, 80)))
+    none.helper_note = ""
+    assert titles(menu_for(none))[0] == NO_HELPER_WORD
+    let mut other = seen(Ok(held(70, 80)))
+    other.write_problem = NOT_THE_OWNER
+    assert titles(menu_for(other))[0] == NOT_THE_OWNER
+}
